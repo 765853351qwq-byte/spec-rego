@@ -5,8 +5,10 @@
 // string's UTF-8 bytes. Decoding follows Go's decodeQuantum exactly: CR and LF are skipped anywhere, padding
 // is required by the padded encodings and refused by the raw one, trailing padding bits are not checked (the
 // encodings are not Strict), and a failure is `illegal base64 data at input byte <n>` with Go's offset into
-// the input bytes. base64url.decode takes the text with or without padding: a text holding '=' is read by the
-// padded encoding, one without by the raw encoding. base64.is_valid is whether StdEncoding decodes the text.
+// the input bytes. base64url.decode takes the text with or without padding the way OPA does it: '=' is
+// appended until the byte length is a multiple of four, then URLEncoding reads the result (so a lone '='
+// already present can complete the padding, and CR/LF count towards the length). base64.is_valid is OPA's:
+// the byte length must be a multiple of four and StdEncoding must decode the text.
 //
 // A decoded byte string becomes a Rego string the way Go reads it: each invalid UTF-8 byte is one U+FFFD
 // (utf8.DecodeRune's acceptance ranges, so an overlong form, a surrogate half or a truncated sequence is
@@ -171,15 +173,22 @@ function decoder(name, map, padded) {
   };
 }
 
+/** OPA's base64url decoding: pad with '=' to a multiple of four bytes, then URLEncoding. */
+function decodeBase64Url(text) {
+  const bytes = utf8Bytes(text);
+  const rest = bytes.length % 4;
+  if (rest !== 0) for (let i = rest; i < 4; i++) bytes.push(0x3d);
+  return decodeBase64(bytes, URL_MAP, true);
+}
+
 // base64UrlDecode(text): the bytes of the base64url `text`, padded or not, or null.
 export function base64UrlDecode(text) {
-  const result = decodeBase64(utf8Bytes(text), URL_MAP, text.includes('='));
+  const result = decodeBase64Url(text);
   return result.error === undefined ? Uint8Array.from(result.bytes) : null;
 }
 
 function base64UrlDecodeBuiltin(args) {
-  const text = operand('base64url.decode', args);
-  const result = decodeBase64(utf8Bytes(text), URL_MAP, text.includes('='));
+  const result = decodeBase64Url(operand('base64url.decode', args));
   if (result.error !== undefined) {
     throw builtinError('base64url.decode', `illegal base64 data at input byte ${result.error}`);
   }
@@ -207,7 +216,13 @@ function hexDecode(args) {
   const bytes = utf8Bytes(operand('hex.decode', args));
   const out = [];
   for (let i = 0; i < bytes.length; i += 2) {
-    if (i + 1 === bytes.length) throw builtinError('hex.decode', 'encoding/hex: odd length hex string');
+    if (i + 1 === bytes.length) {
+      // Go checks the last byte before reporting the odd length: an invalid byte is the earlier problem.
+      if (hexValue(bytes[i]) < 0) {
+        throw builtinError('hex.decode', `encoding/hex: invalid byte: ${quoteByte(bytes[i])}`);
+      }
+      throw builtinError('hex.decode', 'encoding/hex: odd length hex string');
+    }
     const hi = hexValue(bytes[i]);
     if (hi < 0) throw builtinError('hex.decode', `encoding/hex: invalid byte: ${quoteByte(bytes[i])}`);
     const lo = hexValue(bytes[i + 1]);
@@ -220,7 +235,10 @@ function hexDecode(args) {
 defineBuiltin('base64.encode', { fn: encoder('base64.encode', STD, true) });
 defineBuiltin('base64.decode', { fn: decoder('base64.decode', STD_MAP, true) });
 defineBuiltin('base64.is_valid', {
-  fn: (args) => decodeBase64(utf8Bytes(operand('base64.is_valid', args)), STD_MAP, true).error === undefined,
+  fn: (args) => {
+    const bytes = utf8Bytes(operand('base64.is_valid', args));
+    return bytes.length % 4 === 0 && decodeBase64(bytes, STD_MAP, true).error === undefined;
+  },
 });
 defineBuiltin('base64url.encode', { fn: encoder('base64url.encode', URL, true) });
 defineBuiltin('base64url.encode_no_pad', { fn: encoder('base64url.encode_no_pad', URL, false) });
